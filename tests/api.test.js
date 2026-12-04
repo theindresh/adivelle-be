@@ -541,6 +541,42 @@ describe('Adivena Backend — Unit, Security, API & MongoDB Integration Suite', 
 
       await req(`/admin/categories/${catCreate.data.id}`, { method: 'DELETE', token: adminToken });
 
+      // Age Groups CRUD lifecycle
+      const ageSlug = `qa-age-${Date.now()}`;
+      const ageCreate = await req('/admin/age-groups', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          slug: ageSlug,
+          query: '12 – 18',
+          title: '12 – 18 Months',
+          subtitle: 'Toddler Steps',
+          bg_class: 'bg-[#F7F1E7]',
+          image_url: 'https://cdn.example.com/age.jpg',
+          sort_order: 5,
+        },
+      });
+      assert.equal(ageCreate.status, 201);
+      assert.equal(ageCreate.data.ageGroup.slug, ageSlug);
+
+      const agePatch = await req(`/admin/age-groups/${ageCreate.data.ageGroup.id}`, {
+        method: 'PATCH',
+        token: adminToken,
+        body: { title: '12 – 24 Months' },
+      });
+      assert.equal(agePatch.status, 200);
+      assert.equal(agePatch.data.ageGroup.title, '12 – 24 Months');
+
+      const ageList = await req('/age-groups');
+      assert.equal(ageList.status, 200);
+      assert.ok(ageList.data.ageGroups.some((a) => a.slug === ageSlug));
+
+      const ageDel = await req(`/admin/age-groups/${ageCreate.data.ageGroup.id}`, {
+        method: 'DELETE',
+        token: adminToken,
+      });
+      assert.equal(ageDel.status, 200);
+
       // Concurrent order creation must produce distinct order numbers and decrement stock atomically
       const [ordA, ordB] = await Promise.all([
         req('/orders', {
@@ -573,6 +609,32 @@ describe('Adivena Backend — Unit, Security, API & MongoDB Integration Suite', 
       const delProd = await req(`/products/${createdProductId}`, { method: 'DELETE', token: adminToken });
       assert.equal(delProd.status, 200);
       createdProductId = null;
+
+      // User cart & wishlist DB persistence + merge sync
+      const cartPut = await req('/auth/me/cart', {
+        method: 'PUT',
+        token: customerToken,
+        body: { cart: [] },
+      });
+      assert.equal(cartPut.status, 200);
+
+      const wishPut = await req('/auth/me/wishlist', {
+        method: 'PUT',
+        token: customerToken,
+        body: { wishlist: ['000000000000000000000001'] },
+      });
+      assert.equal(wishPut.status, 200);
+
+      const syncRes = await req('/auth/me/sync', {
+        method: 'POST',
+        token: customerToken,
+        body: { cart: [], wishlist: ['000000000000000000000002'] },
+      });
+      assert.equal(syncRes.status, 200);
+      assert.deepEqual(syncRes.data.wishlist.sort(), [
+        '000000000000000000000001',
+        '000000000000000000000002',
+      ]);
     });
   });
 });

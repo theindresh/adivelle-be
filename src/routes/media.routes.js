@@ -130,6 +130,68 @@ router.post(
   }
 );
 
+router.put(
+  '/:id/replace',
+  requireAuth,
+  requireAdmin,
+  runMulter(upload.single('file')),
+  async (req, res, next) => {
+    try {
+      const objId = toObjectId(req.params.id);
+      if (!objId) {
+        return res.status(400).json({ error: 'Invalid media asset ID' });
+      }
+      if (!req.file) {
+        return res.status(400).json({ error: 'No image file uploaded (field name: file)' });
+      }
+
+      const { mediaAssets } = await getCollections();
+      const existing = await mediaAssets.findOne({ _id: objId });
+      if (!existing) {
+        return res.status(404).json({ error: 'Media asset not found' });
+      }
+
+      const uploaded = await uploadImageBuffer(req.file.buffer, {
+        folder: 'adivena/products',
+        filename: req.file.originalname,
+      });
+
+      if (existing.public_id) {
+        await deleteMediaAsset(existing.public_id).catch(() => {});
+      }
+
+      await mediaAssets.updateOne(
+        { _id: objId },
+        {
+          $set: {
+            provider: uploaded.provider,
+            public_id: uploaded.publicId,
+            url: uploaded.url,
+            file_name: req.file.originalname,
+            mime_type: req.file.mimetype,
+            size_bytes: req.file.size,
+            updated_at: new Date(),
+          },
+        }
+      );
+
+      return res.json({
+        asset: {
+          id: objId.toHexString(),
+          provider: uploaded.provider,
+          publicId: uploaded.publicId,
+          url: uploaded.url,
+          fileName: req.file.originalname,
+          mimeType: req.file.mimetype,
+          sizeBytes: req.file.size,
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
 router.delete('/:id', requireAuth, requireAdmin, async (req, res, next) => {
   try {
     const objId = toObjectId(req.params.id);

@@ -12,6 +12,7 @@ export const COLLECTION_SCHEMAS = {
           password_hash: { bsonType: ['string', 'null'] },
           google_id: { bsonType: ['string', 'null'] },
           avatar_url: { bsonType: ['string', 'null'] },
+          avatar_public_id: { bsonType: ['string', 'null'] },
           auth_provider: { enum: ['local', 'google'] },
           phone_encrypted: { bsonType: ['string', 'null'] },
           address_encrypted: { bsonType: ['string', 'null'] },
@@ -228,5 +229,24 @@ export const COLLECTION_SCHEMAS = {
       },
     },
     indexes: [{ key: { public_id: 1 }, unique: true }],
+  },
+
+  [COLLECTIONS.AGE_GROUPS]: {
+    validator: {
+      $jsonSchema: {
+        bsonType: 'object',
+        required: ['slug', 'query', 'title'],
+        properties: {
+          slug: { bsonType: 'string', minLength: 2, maxLength: 60 },
+          query: { bsonType: 'string', minLength: 1, maxLength: 60 },
+          title: { bsonType: 'string', minLength: 2, maxLength: 100 },
+          subtitle: { bsonType: ['string', 'null'], maxLength: 160 },
+          bg_class: { bsonType: ['string', 'null'], maxLength: 60 },
+          image_url: { bsonType: ['string', 'null'], maxLength: 500 },
+          sort_order: { bsonType: 'number' },
+        },
+      },
+    },
+    indexes: [{ key: { slug: 1 }, unique: true }],
   },
 };

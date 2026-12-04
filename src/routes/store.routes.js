@@ -34,6 +34,16 @@ const categorySchema = z.object({
   image_url: z.string().trim().max(500).optional().nullable().default(null),
 });
 
+const ageGroupSchema = z.object({
+  slug: z.string().trim().min(2).max(60).toLowerCase(),
+  query: z.string().trim().min(1).max(60),
+  title: z.string().trim().min(2).max(100),
+  subtitle: z.string().trim().max(160).optional().default(''),
+  bg_class: z.string().trim().max(60).optional().default('bg-[#F7F1E7]'),
+  image_url: z.string().trim().max(500).optional().nullable().default(null),
+  sort_order: z.coerce.number().int().min(0).max(999).optional().default(0),
+});
+
 const offerSchema = z.object({
   badge: z.string().trim().min(2).max(60).optional().default('Special Offer'),
   code: z.string().trim().min(3).max(40).toUpperCase(),
@@ -75,6 +85,27 @@ router.get('/categories', async (_req, res, next) => {
     }));
 
     return res.json({ categories: list });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.get('/age-groups', async (_req, res, next) => {
+  try {
+    const { ageGroups } = await getCollections();
+    const rows = await ageGroups.find().sort({ sort_order: 1, _id: 1 }).toArray();
+    return res.json({
+      ageGroups: rows.map((a) => ({
+        id: a._id.toHexString(),
+        slug: a.slug,
+        query: a.query,
+        title: a.title,
+        subtitle: a.subtitle || '',
+        bg_class: a.bg_class || 'bg-[#F7F1E7]',
+        image_url: a.image_url || null,
+        sort_order: Number(a.sort_order ?? 0),
+      })),
+    });
   } catch (err) {
     return next(err);
   }
@@ -353,6 +384,87 @@ router.delete('/admin/categories/:id', requireAuth, requireAdmin, async (req, re
     const result = await categories.deleteOne({ _id: objId });
     if (result.deletedCount === 0) {
       return res.status(404).json({ error: 'Category not found' });
+    }
+    return res.json({ deleted: true, id: objId.toHexString() });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/admin/age-groups', requireAuth, requireAdmin, validate(ageGroupSchema), async (req, res, next) => {
+  try {
+    const { slug, query, title, subtitle, bg_class, image_url, sort_order } = req.body;
+    const { ageGroups } = await getCollections();
+    const result = await ageGroups.insertOne({
+      slug,
+      query,
+      title,
+      subtitle,
+      bg_class,
+      image_url: image_url || null,
+      sort_order: Number(sort_order ?? 0),
+      created_at: new Date(),
+    });
+    return res.status(201).json({
+      ageGroup: {
+        id: result.insertedId.toHexString(),
+        slug,
+        query,
+        title,
+        subtitle,
+        bg_class,
+        image_url: image_url || null,
+        sort_order: Number(sort_order ?? 0),
+      },
+    });
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return res.status(409).json({ error: 'Age group slug already exists' });
+    }
+    return next(err);
+  }
+});
+
+router.patch('/admin/age-groups/:id', requireAuth, requireAdmin, validate(ageGroupSchema.partial()), async (req, res, next) => {
+  try {
+    const objId = toObjectId(req.params.id);
+    if (!objId) {
+      return res.status(400).json({ error: 'Invalid age group ID' });
+    }
+    const updates = {};
+    for (const key of ['slug', 'query', 'title', 'subtitle', 'bg_class', 'image_url', 'sort_order']) {
+      if (req.body[key] !== undefined) {
+        updates[key] = key === 'image_url' && req.body[key] === '' ? null : req.body[key];
+      }
+    }
+    const { ageGroups } = await getCollections();
+    const updated = await ageGroups.findOneAndUpdate(
+      { _id: objId },
+      { $set: updates },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      return res.status(404).json({ error: 'Age group not found' });
+    }
+    return res.json({ ageGroup: serializeDoc(updated) });
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return res.status(409).json({ error: 'Age group slug already exists' });
+    }
+    return next(err);
+  }
+});
+
+router.delete('/admin/age-groups/:id', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const objId = toObjectId(req.params.id);
+    if (!objId) {
+      return res.status(400).json({ error: 'Invalid age group ID' });
+    }
+    const { ageGroups } = await getCollections();
+    const result = await ageGroups.deleteOne({ _id: objId });
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ error: 'Age group not found' });
     }
     return res.json({ deleted: true, id: objId.toHexString() });
   } catch (err) {
