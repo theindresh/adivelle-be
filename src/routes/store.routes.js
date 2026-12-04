@@ -285,6 +285,8 @@ router.get('/admin/customers', requireAuth, requireAdmin, async (_req, res, next
         id,
         name: c.name,
         email: c.email,
+        avatarUrl: c.avatar_url || null,
+        phone: decrypt(c.phone_encrypted),
         address: decrypt(c.address_encrypted) || 'India',
         ordersCount: Number(s.orders_count || 0),
         totalSpent: Number(s.total_spent || 0),
