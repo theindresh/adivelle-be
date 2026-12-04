@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import { z } from 'zod';
 import { getCollections, toObjectId } from '../config/db.js';
 import { encrypt, decrypt } from '../utils/crypto.js';
@@ -84,10 +85,13 @@ router.post('/', requireAuth, validate(createOrderSchema), async (req, res, next
   }
 
   const { shippingAddress, phone, couponCode, items } = req.body;
-  const { users, products, orders, offers, storeSettings } = await getCollections();
+  let products;
   const decremented = [];
 
   try {
+    const collections = await getCollections();
+    const { users, orders, offers, storeSettings } = collections;
+    products = collections.products;
     let appliedOffer = null;
     if (couponCode) {
       appliedOffer = await offers.findOne({ code: couponCode, is_active: true });
@@ -137,8 +141,10 @@ router.post('/', requireAuth, validate(createOrderSchema), async (req, res, next
       .find({ setting_key: { $in: ['free_shipping_threshold', 'standard_shipping_fee'] } })
       .toArray();
     const settingsMap = Object.fromEntries(settingsDocs.map((s) => [s.setting_key, s.setting_value]));
-    const threshold = Number(settingsMap.free_shipping_threshold || 999);
-    const stdFee = Number(settingsMap.standard_shipping_fee || 79);
+    const rawThreshold = Number(settingsMap.free_shipping_threshold);
+    const rawStdFee = Number(settingsMap.standard_shipping_fee);
+    const threshold = Number.isFinite(rawThreshold) ? rawThreshold : 999;
+    const stdFee = Number.isFinite(rawStdFee) ? rawStdFee : 79;
 
     const discountAmount = appliedOffer
       ? Math.round((subtotal * Number(appliedOffer.discount_percent)) / 100)
@@ -148,7 +154,7 @@ router.post('/', requireAuth, validate(createOrderSchema), async (req, res, next
     const discountedSubtotal = Math.max(0, subtotal - discountAmount);
     const shippingFee = discountedSubtotal >= threshold ? 0 : stdFee;
     const total = discountedSubtotal + shippingFee;
-    const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
+    const orderNumber = `ORD-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const now = new Date();
 
     const orderResult = await orders.insertOne({
@@ -193,7 +199,9 @@ router.post('/', requireAuth, validate(createOrderSchema), async (req, res, next
       status: 'Pending',
     });
   } catch (err) {
-    await restoreStock(products, decremented);
+    if (products) {
+      await restoreStock(products, decremented);
+    }
     return next(err);
   }
 });

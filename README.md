@@ -10,7 +10,7 @@ npm run db:init
 npm run dev
 ```
 
-- `npm run db:init` — Creates `$jsonSchema` validators and indexes across all 10 collections in MongoDB and seeds initial categories, products, settings, offers, and admin account (`admin@adivelle.in` / `Admin@123`).
+- `npm run db:init` — Creates `$jsonSchema` validators and indexes across all 10 collections in MongoDB and seeds initial categories, settings, and admin account (`admin@adivena.com` / `2027@advena`).
 - `npm run start` — Starts the production server on `PORT` (default `5000`).
 - `npm run test:coverage` — Runs security, unit, and MongoDB Atlas integration tests (`25/25`).
 

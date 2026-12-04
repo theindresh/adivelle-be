@@ -31,6 +31,7 @@ const categorySchema = z.object({
   name: z.string().trim().min(2).max(100),
   tint: z.string().trim().max(50).optional().default('bg-oat'),
   description: z.string().trim().max(255).optional().default(''),
+  image_url: z.string().trim().max(500).optional().nullable().default(null),
 });
 
 const offerSchema = z.object({
@@ -48,7 +49,7 @@ const validateOfferSchema = z.object({
 
 const settingsSchema = z.record(
   z.string().trim().min(1).max(80),
-  z.string().trim().max(255)
+  z.string().trim().max(500)
 );
 
 // Public Storefront Endpoints
@@ -69,6 +70,7 @@ router.get('/categories', async (_req, res, next) => {
       name: c.name,
       tint: c.tint,
       description: c.description || '',
+      image_url: c.image_url || null,
       item_count: countMap.get(c.slug) ?? 0,
     }));
 
@@ -287,13 +289,14 @@ router.get('/admin/messages', requireAuth, requireAdmin, async (_req, res, next)
 
 router.post('/admin/categories', requireAuth, requireAdmin, validate(categorySchema), async (req, res, next) => {
   try {
-    const { slug, name, tint, description } = req.body;
+    const { slug, name, tint, description, image_url } = req.body;
     const { categories } = await getCollections();
     const result = await categories.insertOne({
       slug,
       name,
       tint,
       description,
+      image_url: image_url || null,
       created_at: new Date(),
     });
     return res.status(201).json({
@@ -302,7 +305,36 @@ router.post('/admin/categories', requireAuth, requireAdmin, validate(categorySch
       name,
       tint,
       description,
+      image_url: image_url || null,
     });
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return res.status(409).json({ error: 'Category slug already exists' });
+    }
+    return next(err);
+  }
+});
+
+router.patch('/admin/categories/:id', requireAuth, requireAdmin, validate(categorySchema.partial()), async (req, res, next) => {
+  try {
+    const objId = toObjectId(req.params.id);
+    if (!objId) {
+      return res.status(400).json({ error: 'Invalid category ID' });
+    }
+    const updates = {};
+    for (const key of ['slug', 'name', 'tint', 'description', 'image_url']) {
+      if (req.body[key] !== undefined) updates[key] = req.body[key] === '' ? null : req.body[key];
+    }
+    const { categories } = await getCollections();
+    const updated = await categories.findOneAndUpdate(
+      { _id: objId },
+      { $set: updates },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      return res.status(404).json({ error: 'Category not found' });
+    }
+    return res.json({ category: serializeDoc(updated) });
   } catch (err) {
     if (isDuplicateKeyError(err)) {
       return res.status(409).json({ error: 'Category slug already exists' });

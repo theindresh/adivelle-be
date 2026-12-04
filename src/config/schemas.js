@@ -39,6 +39,7 @@ export const COLLECTION_SCHEMAS = {
           name: { bsonType: 'string', minLength: 2, maxLength: 100 },
           tint: { bsonType: 'string', maxLength: 50 },
           description: { bsonType: ['string', 'null'], maxLength: 255 },
+          image_url: { bsonType: ['string', 'null'], maxLength: 500 },
         },
       },
     },
@@ -204,7 +205,7 @@ export const COLLECTION_SCHEMAS = {
         required: ['setting_key', 'setting_value'],
         properties: {
           setting_key: { bsonType: 'string', minLength: 1, maxLength: 80 },
-          setting_value: { bsonType: 'string', maxLength: 255 },
+          setting_value: { bsonType: 'string', maxLength: 500 },
         },
       },
     },

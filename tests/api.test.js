@@ -43,7 +43,7 @@ describe('Adivena Backend — Unit, Security, API & MongoDB Integration Suite', 
 
     const loginRes = await req('/auth/login', {
       method: 'POST',
-      body: { email: 'admin@adivelle.in', password: 'Admin@123' },
+      body: { email: 'admin@adivena.com', password: '2027@advena' },
     });
     assert.equal(loginRes.status, 200);
     adminToken = loginRes.data.token;
@@ -480,6 +480,99 @@ describe('Adivena Backend — Unit, Security, API & MongoDB Integration Suite', 
         body: { ['k'.repeat(90)]: 'value' },
       });
       assert.equal(res.status, 400);
+    });
+
+    it('serves public storefront endpoints and admin management endpoints', async () => {
+      const [cats, tests, offs, sets] = await Promise.all([
+        req('/categories'),
+        req('/testimonials'),
+        req('/offers'),
+        req('/settings'),
+      ]);
+      assert.equal(cats.status, 200);
+      assert.ok(Array.isArray(cats.data.categories));
+      assert.equal(tests.status, 200);
+      assert.ok(Array.isArray(tests.data.testimonials));
+      assert.equal(offs.status, 200);
+      assert.ok(Array.isArray(offs.data.offers));
+      assert.equal(sets.status, 200);
+      assert.equal(typeof sets.data.settings, 'object');
+
+      const [dash, custs, msgs, integ, mediaStat, myOrders, allOrders] = await Promise.all([
+        req('/admin/dashboard', { token: adminToken }),
+        req('/admin/customers', { token: adminToken }),
+        req('/admin/messages', { token: adminToken }),
+        req('/admin/integrations', { token: adminToken }),
+        req('/media/status', { token: adminToken }),
+        req('/orders/my', { token: customerToken }),
+        req('/orders', { token: adminToken }),
+      ]);
+      assert.equal(dash.status, 200);
+      assert.equal(typeof dash.data.stats, 'object');
+      assert.equal(custs.status, 200);
+      assert.ok(Array.isArray(custs.data.customers));
+      assert.equal(msgs.status, 200);
+      assert.ok(Array.isArray(msgs.data.messages));
+      assert.equal(integ.status, 200);
+      assert.equal(mediaStat.status, 200);
+      assert.equal(myOrders.status, 200);
+      assert.ok(Array.isArray(myOrders.data.orders));
+      assert.equal(allOrders.status, 200);
+      assert.ok(Array.isArray(allOrders.data.orders));
+    });
+
+    it('updates a category via PATCH /admin/categories/:id and handles concurrent orders cleanly', async () => {
+      const catSlug = `qa-upd-${Date.now()}`;
+      const catCreate = await req('/admin/categories', {
+        method: 'POST',
+        token: adminToken,
+        body: { slug: catSlug, name: 'QA Update Cat', tint: 'bg-oat', description: 'Initial' },
+      });
+      assert.equal(catCreate.status, 201);
+
+      const catPatch = await req(`/admin/categories/${catCreate.data.id}`, {
+        method: 'PATCH',
+        token: adminToken,
+        body: { name: 'QA Updated Cat', image_url: 'https://cdn.example.com/cat.jpg' },
+      });
+      assert.equal(catPatch.status, 200);
+      assert.equal(catPatch.data.category.name, 'QA Updated Cat');
+      assert.equal(catPatch.data.category.image_url, 'https://cdn.example.com/cat.jpg');
+
+      await req(`/admin/categories/${catCreate.data.id}`, { method: 'DELETE', token: adminToken });
+
+      // Concurrent order creation must produce distinct order numbers and decrement stock atomically
+      const [ordA, ordB] = await Promise.all([
+        req('/orders', {
+          method: 'POST',
+          token: customerToken,
+          body: {
+            shippingAddress: '101 Sage Lane, Delhi',
+            phone: '+91 98111 00001',
+            items: [{ productId: createdProductId, quantity: 1 }],
+          },
+        }),
+        req('/orders', {
+          method: 'POST',
+          token: customerToken,
+          body: {
+            shippingAddress: '101 Sage Lane, Delhi',
+            phone: '+91 98111 00001',
+            items: [{ productId: createdProductId, quantity: 1 }],
+          },
+        }),
+      ]);
+      assert.equal(ordA.status, 201);
+      assert.equal(ordB.status, 201);
+      assert.notEqual(ordA.data.orderNumber, ordB.data.orderNumber);
+
+      // Clean up test orders and product
+      const { orders } = await getCollections();
+      await orders.deleteMany({ order_number: { $in: [ordA.data.orderNumber, ordB.data.orderNumber] } });
+
+      const delProd = await req(`/products/${createdProductId}`, { method: 'DELETE', token: adminToken });
+      assert.equal(delProd.status, 200);
+      createdProductId = null;
     });
   });
 });
