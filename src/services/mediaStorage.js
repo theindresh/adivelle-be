@@ -26,10 +26,10 @@ function configureCloudinary() {
 /**
  * Uploads an image buffer to Cloudinary and returns its secure URL and public_id.
  */
-export function uploadImageBuffer(buffer, { folder = 'adivelle/products', filename } = {}) {
+export function uploadImageBuffer(buffer, { folder = 'adivena/products', filename } = {}) {
   if (!isMediaConfigured()) {
     const err = new Error(
-      'Cloudinary media storage is not configured. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in adivelle-be/.env.'
+      'Cloudinary media storage is not configured. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in backend .env.'
     );
     err.statusCode = 503;
     throw err;

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import pool from '../config/db.js';
+import { getCollections, toObjectId } from '../config/db.js';
 import { encrypt, decrypt } from '../utils/crypto.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import { validate } from '../middleware/validate.js';
@@ -18,16 +18,29 @@ const createOrderSchema = z.object({
   items: z
     .array(
       z.object({
-        productId: z.coerce.number().int().positive(),
+        productId: z.string().trim().regex(/^[0-9a-fA-F]{24}$/, 'Invalid product ID'),
         quantity: z.coerce.number().int().min(1).max(20),
       })
     )
-    .min(1),
+    .min(1)
+    .max(50),
 });
 
 const statusSchema = z.object({
   status: z.enum(['Pending', 'Processing', 'Shipped', 'Delivered', 'Cancelled']),
 });
+
+/**
+ * Restores previously decremented product stock counts if order creation fails mid-flight.
+ */
+async function restoreStock(productsCol, decrementedItems) {
+  for (const d of decrementedItems) {
+    await productsCol.updateOne(
+      { _id: d.productObjId },
+      { $inc: { stock: d.quantity }, $set: { updated_at: new Date() } }
+    ).catch(() => {});
+  }
+}
 
 // Public safe order status lookup (no sensitive PII exposed)
 router.get('/track/:orderNumber', async (req, res, next) => {
@@ -37,22 +50,11 @@ router.get('/track/:orderNumber', async (req, res, next) => {
       return res.status(400).json({ error: 'Enter a valid order number (e.g. ORD-8841)' });
     }
 
-    const [rows] = await pool.execute(
-      `SELECT o.id, o.order_number, o.subtotal, o.shipping_fee, o.total, o.status, o.created_at, o.updated_at
-       FROM orders o WHERE UPPER(o.order_number) = ?`,
-      [clean]
-    );
-    if (rows.length === 0) {
+    const { orders } = await getCollections();
+    const order = await orders.findOne({ order_number: clean });
+    if (!order) {
       return res.status(404).json({ error: `Order ${clean} was not found` });
     }
-
-    const order = rows[0];
-    const [items] = await pool.execute(
-      `SELECT p.name, oi.quantity, oi.unit_price
-       FROM order_items oi JOIN products p ON p.id = oi.product_id
-       WHERE oi.order_id = ?`,
-      [order.id]
-    );
 
     return res.json({
       order: {
@@ -63,7 +65,11 @@ router.get('/track/:orderNumber', async (req, res, next) => {
         total: Number(order.total),
         createdAt: order.created_at,
         updatedAt: order.updated_at,
-        items,
+        items: (order.items || []).map((i) => ({
+          name: i.name,
+          quantity: Number(i.quantity),
+          unit_price: Number(i.unit_price),
+        })),
       },
     });
   } catch (err) {
@@ -72,95 +78,112 @@ router.get('/track/:orderNumber', async (req, res, next) => {
 });
 
 router.post('/', requireAuth, validate(createOrderSchema), async (req, res, next) => {
-  const conn = await pool.getConnection();
+  const userObjId = toObjectId(req.user.id);
+  if (!userObjId) {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+
+  const { shippingAddress, phone, couponCode, items } = req.body;
+  const { users, products, orders, offers, storeSettings } = await getCollections();
+  const decremented = [];
+
   try {
-    const { shippingAddress, phone, couponCode, items } = req.body;
-    await conn.beginTransaction();
+    let appliedOffer = null;
+    if (couponCode) {
+      appliedOffer = await offers.findOne({ code: couponCode, is_active: true });
+      if (!appliedOffer) {
+        return res.status(400).json({ error: `Offer code "${couponCode}" is invalid or inactive` });
+      }
+    }
 
     let subtotal = 0;
     const resolvedItems = [];
 
     for (const item of items) {
-      const [rows] = await conn.execute(
-        'SELECT id, name, price, stock FROM products WHERE id = ? FOR UPDATE',
-        [item.productId]
-      );
-      if (rows.length === 0) {
-        await conn.rollback();
-        return res.status(404).json({ error: `Product ${item.productId} not found` });
+      const prodObjId = toObjectId(item.productId);
+      if (!prodObjId) {
+        await restoreStock(products, decremented);
+        return res.status(400).json({ error: 'Invalid product ID' });
       }
-      const prod = rows[0];
-      if (prod.stock < item.quantity) {
-        await conn.rollback();
-        return res.status(409).json({ error: `Insufficient stock for ${prod.name}` });
-      }
-      const lineTotal = Number(prod.price) * item.quantity;
-      subtotal += lineTotal;
-      resolvedItems.push({ ...item, name: prod.name, unitPrice: Number(prod.price) });
 
-      await conn.execute('UPDATE products SET stock = stock - ? WHERE id = ?', [
-        item.quantity,
-        prod.id,
-      ]);
+      // Atomic conditional stock decrement avoids race-condition overselling across topologies.
+      const decrementedProd = await products.findOneAndUpdate(
+        { _id: prodObjId, stock: { $gte: item.quantity } },
+        { $inc: { stock: -item.quantity }, $set: { updated_at: new Date() } },
+        { returnDocument: 'before' }
+      );
+
+      if (!decrementedProd) {
+        await restoreStock(products, decremented);
+        const exists = await products.findOne({ _id: prodObjId }, { projection: { name: 1 } });
+        if (!exists) {
+          return res.status(404).json({ error: `Product ${item.productId} not found` });
+        }
+        return res.status(409).json({ error: `Insufficient stock for ${exists.name}` });
+      }
+
+      decremented.push({ productObjId: decrementedProd._id, quantity: item.quantity });
+      const unitPrice = Number(decrementedProd.price);
+      subtotal += unitPrice * item.quantity;
+      resolvedItems.push({
+        product_id: decrementedProd._id,
+        name: decrementedProd.name,
+        quantity: item.quantity,
+        unit_price: unitPrice,
+      });
     }
 
-    const [[thresholdRow]] = await conn.query(
-      "SELECT setting_value FROM store_settings WHERE setting_key = 'free_shipping_threshold'"
-    );
-    const [[feeRow]] = await conn.query(
-      "SELECT setting_value FROM store_settings WHERE setting_key = 'standard_shipping_fee'"
-    );
-    const threshold = Number(thresholdRow?.setting_value || 999);
-    const stdFee = Number(feeRow?.setting_value || 79);
+    const settingsDocs = await storeSettings
+      .find({ setting_key: { $in: ['free_shipping_threshold', 'standard_shipping_fee'] } })
+      .toArray();
+    const settingsMap = Object.fromEntries(settingsDocs.map((s) => [s.setting_key, s.setting_value]));
+    const threshold = Number(settingsMap.free_shipping_threshold || 999);
+    const stdFee = Number(settingsMap.standard_shipping_fee || 79);
 
-    let discountAmount = 0;
-    let appliedCode = null;
-    if (couponCode) {
-      const [offerRows] = await conn.execute(
-        'SELECT code, discount_percent FROM offers WHERE UPPER(code) = ? AND is_active = 1',
-        [couponCode]
-      );
-      if (offerRows.length === 0) {
-        await conn.rollback();
-        return res.status(400).json({ error: `Offer code "${couponCode}" is invalid or inactive` });
-      }
-      discountAmount = Math.round((subtotal * Number(offerRows[0].discount_percent)) / 100);
-      appliedCode = offerRows[0].code;
-    }
+    const discountAmount = appliedOffer
+      ? Math.round((subtotal * Number(appliedOffer.discount_percent)) / 100)
+      : 0;
+    const appliedCode = appliedOffer ? appliedOffer.code : null;
 
     const discountedSubtotal = Math.max(0, subtotal - discountAmount);
     const shippingFee = discountedSubtotal >= threshold ? 0 : stdFee;
     const total = discountedSubtotal + shippingFee;
     const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
+    const now = new Date();
 
-    const [orderRes] = await conn.execute(
-      `INSERT INTO orders (order_number, user_id, shipping_address_encrypted, phone_encrypted, subtotal, discount_amount, coupon_code, shipping_fee, total, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')`,
-      [orderNumber, req.user.id, encrypt(shippingAddress), encrypt(phone), subtotal, discountAmount, appliedCode, shippingFee, total]
-    );
+    const orderResult = await orders.insertOne({
+      order_number: orderNumber,
+      user_id: userObjId,
+      shipping_address_encrypted: encrypt(shippingAddress),
+      phone_encrypted: encrypt(phone),
+      subtotal,
+      discount_amount: discountAmount,
+      coupon_code: appliedCode,
+      shipping_fee: shippingFee,
+      total,
+      status: 'Pending',
+      items: resolvedItems,
+      created_at: now,
+      updated_at: now,
+    });
 
-    for (const ri of resolvedItems) {
-      await conn.execute(
-        'INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?)',
-        [orderRes.insertId, ri.productId, ri.quantity, ri.unitPrice]
-      );
-    }
-
-    await conn.commit();
-
-    const [[userRow]] = await conn.execute('SELECT name, email FROM users WHERE id = ?', [req.user.id]);
+    const userRow = await users.findOne({ _id: userObjId }, { projection: { name: 1, email: 1 } });
     if (userRow) {
       sendOrderConfirmationEmail({
         to: userRow.email,
         name: userRow.name,
         orderNumber,
         total,
-        items: resolvedItems,
+        items: resolvedItems.map((i) => ({
+          name: i.name,
+          quantity: i.quantity,
+          unitPrice: i.unit_price,
+        })),
       });
     }
 
     return res.status(201).json({
-      id: orderRes.insertId,
+      id: orderResult.insertedId.toHexString(),
       orderNumber,
       subtotal,
       discountAmount,
@@ -170,23 +193,23 @@ router.post('/', requireAuth, validate(createOrderSchema), async (req, res, next
       status: 'Pending',
     });
   } catch (err) {
-    await conn.rollback();
+    await restoreStock(products, decremented);
     return next(err);
-  } finally {
-    conn.release();
   }
 });
 
 router.get('/my', requireAuth, async (req, res, next) => {
   try {
-    const [rows] = await pool.execute(
-      `SELECT id, order_number, shipping_address_encrypted, phone_encrypted, subtotal, shipping_fee, total, status, created_at
-       FROM orders WHERE user_id = ? ORDER BY id DESC`,
-      [req.user.id]
-    );
+    const userObjId = toObjectId(req.user.id);
+    if (!userObjId) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
 
-    const orders = rows.map((o) => ({
-      id: o.id,
+    const { orders } = await getCollections();
+    const rows = await orders.find({ user_id: userObjId }).sort({ _id: -1 }).toArray();
+
+    const list = rows.map((o) => ({
+      id: o._id.toHexString(),
       orderNumber: o.order_number,
       shippingAddress: decrypt(o.shipping_address_encrypted),
       phone: decrypt(o.phone_encrypted),
@@ -197,7 +220,7 @@ router.get('/my', requireAuth, async (req, res, next) => {
       createdAt: o.created_at,
     }));
 
-    return res.json({ orders });
+    return res.json({ orders: list });
   } catch (err) {
     return next(err);
   }
@@ -205,29 +228,33 @@ router.get('/my', requireAuth, async (req, res, next) => {
 
 router.get('/', requireAuth, requireAdmin, async (_req, res, next) => {
   try {
-    const [rows] = await pool.execute(
-      `SELECT o.id, o.order_number, u.name AS customer_name, u.email AS customer_email,
-              o.shipping_address_encrypted, o.phone_encrypted, o.subtotal, o.shipping_fee, o.total, o.status, o.created_at
-       FROM orders o
-       JOIN users u ON u.id = o.user_id
-       ORDER BY o.id DESC`
-    );
+    const { orders, users } = await getCollections();
+    const rows = await orders.find().sort({ _id: -1 }).toArray();
 
-    const orders = rows.map((o) => ({
-      id: o.id,
-      orderNumber: o.order_number,
-      customerName: o.customer_name,
-      customerEmail: o.customer_email,
-      shippingAddress: decrypt(o.shipping_address_encrypted),
-      phone: decrypt(o.phone_encrypted),
-      subtotal: Number(o.subtotal),
-      shippingFee: Number(o.shipping_fee),
-      total: Number(o.total),
-      status: o.status,
-      createdAt: o.created_at,
-    }));
+    const userIds = [...new Set(rows.map((o) => o.user_id).filter(Boolean))];
+    const userDocs = userIds.length
+      ? await users.find({ _id: { $in: userIds } }, { projection: { name: 1, email: 1 } }).toArray()
+      : [];
+    const userMap = new Map(userDocs.map((u) => [u._id.toHexString(), u]));
 
-    return res.json({ orders });
+    const list = rows.map((o) => {
+      const cust = userMap.get(o.user_id?.toHexString?.() || '') || {};
+      return {
+        id: o._id.toHexString(),
+        orderNumber: o.order_number,
+        customerName: cust.name || 'Customer',
+        customerEmail: cust.email || '',
+        shippingAddress: decrypt(o.shipping_address_encrypted),
+        phone: decrypt(o.phone_encrypted),
+        subtotal: Number(o.subtotal),
+        shippingFee: Number(o.shipping_fee),
+        total: Number(o.total),
+        status: o.status,
+        createdAt: o.created_at,
+      };
+    });
+
+    return res.json({ orders: list });
   } catch (err) {
     return next(err);
   }
@@ -235,33 +262,34 @@ router.get('/', requireAuth, requireAdmin, async (_req, res, next) => {
 
 router.patch('/:id/status', requireAuth, requireAdmin, validate(statusSchema), async (req, res, next) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const orderObjId = toObjectId(req.params.id);
+    if (!orderObjId) {
       return res.status(400).json({ error: 'Invalid order ID' });
     }
-    const [result] = await pool.execute('UPDATE orders SET status = ? WHERE id = ?', [
-      req.body.status,
-      id,
-    ]);
-    if (result.affectedRows === 0) {
+
+    const { orders, users } = await getCollections();
+    const updatedOrder = await orders.findOneAndUpdate(
+      { _id: orderObjId },
+      { $set: { status: req.body.status, updated_at: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!updatedOrder) {
       return res.status(404).json({ error: 'Order not found' });
     }
 
-    const [[ordInfo]] = await pool.execute(
-      `SELECT o.order_number, u.name, u.email
-       FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ?`,
-      [id]
-    );
-    if (ordInfo) {
+    const cust = updatedOrder.user_id
+      ? await users.findOne({ _id: updatedOrder.user_id }, { projection: { name: 1, email: 1 } })
+      : null;
+    if (cust) {
       sendOrderStatusEmail({
-        to: ordInfo.email,
-        name: ordInfo.name,
-        orderNumber: ordInfo.order_number,
+        to: cust.email,
+        name: cust.name,
+        orderNumber: updatedOrder.order_number,
         status: req.body.status,
       });
     }
 
-    return res.json({ updated: true, id, status: req.body.status });
+    return res.json({ updated: true, id: orderObjId.toHexString(), status: req.body.status });
   } catch (err) {
     return next(err);
   }

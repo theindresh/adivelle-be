@@ -5,14 +5,19 @@ export function notFound(req, res) {
 }
 
 export function errorHandler(err, req, res, _next) {
-  const status = err.statusCode || 500;
+  const status = err.statusCode || err.status || 500;
   const isProd = process.env.NODE_ENV === 'production';
 
-  if (!isProd) {
+  if (!isProd && status >= 500) {
     console.error('[Error]', err);
   }
 
-  res.status(status).json({
-    error: status === 500 && isProd ? 'Internal server error' : err.message || 'Internal server error',
-  });
+  const message =
+    err.type === 'entity.parse.failed'
+      ? 'Invalid JSON payload'
+      : status === 500 && isProd
+      ? 'Internal server error'
+      : err.message || 'Internal server error';
+
+  res.status(status).json({ error: message });
 }

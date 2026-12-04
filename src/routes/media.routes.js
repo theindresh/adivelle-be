@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import multer from 'multer';
-import pool from '../config/db.js';
+import { getCollections, serializeDoc, toObjectId } from '../config/db.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import {
   isMediaConfigured,
@@ -39,66 +39,91 @@ router.get('/status', requireAuth, requireAdmin, (_req, res) => {
 
 router.get('/', requireAuth, requireAdmin, async (_req, res, next) => {
   try {
-    const [rows] = await pool.query(
-      'SELECT id, provider, public_id, url, file_name, mime_type, size_bytes, created_at FROM media_assets ORDER BY id DESC'
-    );
-    return res.json({ assets: rows });
+    const { mediaAssets } = await getCollections();
+    const rows = await mediaAssets.find().sort({ _id: -1 }).toArray();
+    return res.json({ assets: rows.map(serializeDoc) });
   } catch (err) {
     return next(err);
   }
 });
 
-router.post(
-  '/upload',
-  requireAuth,
-  requireAdmin,
-  (req, res, next) => {
-    upload.single('file')(req, res, (err) => {
+function runMulter(multerMiddleware) {
+  return (req, res, next) => {
+    multerMiddleware(req, res, (err) => {
       if (err) {
         if (err.code === 'LIMIT_FILE_SIZE') {
           err.statusCode = 400;
-          err.message = 'Image must be 5MB or smaller';
+          err.message = 'Each image must be 5MB or smaller';
+        } else if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+          err.statusCode = 400;
+          err.message = 'Maximum 10 images can be uploaded at once';
         }
         return next(err);
       }
       return next();
     });
-  },
+  };
+}
+
+async function persistUploadedFile(file) {
+  const uploaded = await uploadImageBuffer(file.buffer, {
+    folder: 'adivena/products',
+    filename: file.originalname,
+  });
+
+  const { mediaAssets } = await getCollections();
+  const result = await mediaAssets.insertOne({
+    provider: uploaded.provider,
+    public_id: uploaded.publicId,
+    url: uploaded.url,
+    file_name: file.originalname,
+    mime_type: file.mimetype,
+    size_bytes: file.size,
+    created_at: new Date(),
+  });
+
+  return {
+    id: result.insertedId.toHexString(),
+    provider: uploaded.provider,
+    publicId: uploaded.publicId,
+    url: uploaded.url,
+    fileName: file.originalname,
+    mimeType: file.mimetype,
+    sizeBytes: file.size,
+  };
+}
+
+router.post(
+  '/upload',
+  requireAuth,
+  requireAdmin,
+  runMulter(upload.single('file')),
   async (req, res, next) => {
     try {
       if (!req.file) {
         return res.status(400).json({ error: 'No image file uploaded (field name: file)' });
       }
+      const asset = await persistUploadedFile(req.file);
+      return res.status(201).json({ asset });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
 
-      const uploaded = await uploadImageBuffer(req.file.buffer, {
-        folder: 'adivelle/products',
-        filename: req.file.originalname,
-      });
-
-      const [result] = await pool.execute(
-        `INSERT INTO media_assets (provider, public_id, url, file_name, mime_type, size_bytes)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-          uploaded.provider,
-          uploaded.publicId,
-          uploaded.url,
-          req.file.originalname,
-          req.file.mimetype,
-          req.file.size,
-        ]
-      );
-
-      return res.status(201).json({
-        asset: {
-          id: result.insertId,
-          provider: uploaded.provider,
-          publicId: uploaded.publicId,
-          url: uploaded.url,
-          fileName: req.file.originalname,
-          mimeType: req.file.mimetype,
-          sizeBytes: req.file.size,
-        },
-      });
+router.post(
+  '/upload-multiple',
+  requireAuth,
+  requireAdmin,
+  runMulter(upload.array('files', 10)),
+  async (req, res, next) => {
+    try {
+      const files = req.files || [];
+      if (files.length === 0) {
+        return res.status(400).json({ error: 'No image files uploaded (field name: files)' });
+      }
+      const assets = await Promise.all(files.map((file) => persistUploadedFile(file)));
+      return res.status(201).json({ assets });
     } catch (err) {
       return next(err);
     }
@@ -107,18 +132,20 @@ router.post(
 
 router.delete('/:id', requireAuth, requireAdmin, async (req, res, next) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const objId = toObjectId(req.params.id);
+    if (!objId) {
       return res.status(400).json({ error: 'Invalid media asset ID' });
     }
-    const [rows] = await pool.execute('SELECT public_id FROM media_assets WHERE id = ?', [id]);
-    if (rows.length === 0) {
+
+    const { mediaAssets } = await getCollections();
+    const existing = await mediaAssets.findOne({ _id: objId }, { projection: { public_id: 1 } });
+    if (!existing) {
       return res.status(404).json({ error: 'Media asset not found' });
     }
 
-    await deleteMediaAsset(rows[0].public_id).catch(() => {});
-    await pool.execute('DELETE FROM media_assets WHERE id = ?', [id]);
-    return res.json({ deleted: true, id });
+    await deleteMediaAsset(existing.public_id).catch(() => {});
+    await mediaAssets.deleteOne({ _id: objId });
+    return res.json({ deleted: true, id: objId.toHexString() });
   } catch (err) {
     return next(err);
   }

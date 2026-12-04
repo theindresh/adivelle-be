@@ -2,7 +2,11 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
-import pool from '../config/db.js';
+import {
+  getCollections,
+  isDuplicateKeyError,
+  toObjectId,
+} from '../config/db.js';
 import { encrypt, decrypt } from '../utils/crypto.js';
 import { signToken, requireAuth } from '../middleware/auth.js';
 import { validate } from '../middleware/validate.js';
@@ -58,26 +62,56 @@ const updateProfileSchema = z.object({
   address: z.string().trim().min(5, 'Address must be at least 5 characters').max(500).optional().or(z.literal('')),
 });
 
+function formatAuthUser(doc, overrides = {}) {
+  return {
+    id: doc._id.toHexString(),
+    name: overrides.name ?? doc.name,
+    email: doc.email,
+    role: doc.role,
+    avatarUrl: overrides.avatarUrl !== undefined ? overrides.avatarUrl : (doc.avatar_url || null),
+    authProvider: doc.auth_provider,
+    phone: decrypt(doc.phone_encrypted),
+    address: decrypt(doc.address_encrypted),
+  };
+}
+
 router.post('/register', validate(registerSchema), async (req, res, next) => {
   try {
     const { name, email, password, phone, address } = req.body;
+    const { users } = await getCollections();
 
-    const [existing] = await pool.execute('SELECT id FROM users WHERE email = ?', [email]);
-    if (existing.length > 0) {
+    const existing = await users.findOne({ email }, { projection: { _id: 1 } });
+    if (existing) {
       return res.status(409).json({ error: 'An account with this email already exists' });
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
     const cleanPhone = phone ? phone.trim() : null;
     const cleanAddress = address ? address.trim() : null;
+    const now = new Date();
 
-    const [result] = await pool.execute(
-      `INSERT INTO users (name, email, password_hash, auth_provider, phone_encrypted, address_encrypted, role)
-       VALUES (?, ?, ?, 'local', ?, ?, 'customer')`,
-      [name, email, passwordHash, encrypt(cleanPhone), encrypt(cleanAddress)]
-    );
+    const result = await users.insertOne({
+      name,
+      email,
+      password_hash: passwordHash,
+      google_id: null,
+      avatar_url: null,
+      auth_provider: 'local',
+      phone_encrypted: encrypt(cleanPhone),
+      address_encrypted: encrypt(cleanAddress),
+      role: 'customer',
+      created_at: now,
+      updated_at: now,
+    });
 
-    const user = { id: result.insertId, name, email, role: 'customer', authProvider: 'local', avatarUrl: null };
+    const user = {
+      id: result.insertedId.toHexString(),
+      name,
+      email,
+      role: 'customer',
+      authProvider: 'local',
+      avatarUrl: null,
+    };
     const token = signToken(user);
     sendWelcomeEmail({ to: email, name });
 
@@ -90,6 +124,9 @@ router.post('/register', validate(registerSchema), async (req, res, next) => {
       },
     });
   } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return res.status(409).json({ error: 'An account with this email already exists' });
+    }
     return next(err);
   }
 });
@@ -97,17 +134,13 @@ router.post('/register', validate(registerSchema), async (req, res, next) => {
 router.post('/login', validate(loginSchema), async (req, res, next) => {
   try {
     const { email, password } = req.body;
+    const { users } = await getCollections();
 
-    const [rows] = await pool.execute(
-      'SELECT id, name, email, password_hash, avatar_url, auth_provider, phone_encrypted, address_encrypted, role FROM users WHERE email = ?',
-      [email]
-    );
-
-    if (rows.length === 0) {
+    const userRow = await users.findOne({ email });
+    if (!userRow) {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    const userRow = rows[0];
     if (!userRow.password_hash) {
       return res.status(400).json({
         error: 'This account uses Google Sign-In. Please continue with Google.',
@@ -119,20 +152,9 @@ router.post('/login', validate(loginSchema), async (req, res, next) => {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    const token = signToken(userRow);
-    return res.json({
-      token,
-      user: {
-        id: userRow.id,
-        name: userRow.name,
-        email: userRow.email,
-        role: userRow.role,
-        avatarUrl: userRow.avatar_url,
-        authProvider: userRow.auth_provider,
-        phone: decrypt(userRow.phone_encrypted),
-        address: decrypt(userRow.address_encrypted),
-      },
-    });
+    const user = formatAuthUser(userRow);
+    const token = signToken(user);
+    return res.json({ token, user });
   } catch (err) {
     return next(err);
   }
@@ -161,38 +183,35 @@ router.post('/google', validate(googleAuthSchema), async (req, res, next) => {
     const name = payload.name || email.split('@')[0];
     const avatarUrl = payload.picture || null;
 
-    const [rows] = await pool.execute(
-      'SELECT id, name, email, google_id, avatar_url, auth_provider, phone_encrypted, address_encrypted, role FROM users WHERE google_id = ? OR email = ? LIMIT 1',
-      [googleId, email]
-    );
+    const { users } = await getCollections();
+    const existing = await users.findOne({ $or: [{ google_id: googleId }, { email }] });
 
     let userObj;
-    if (rows.length > 0) {
-      const existing = rows[0];
+    if (existing) {
       if (!existing.google_id || existing.avatar_url !== avatarUrl) {
-        await pool.execute(
-          'UPDATE users SET google_id = ?, avatar_url = ? WHERE id = ?',
-          [googleId, avatarUrl, existing.id]
+        await users.updateOne(
+          { _id: existing._id },
+          { $set: { google_id: googleId, avatar_url: avatarUrl, updated_at: new Date() } }
         );
       }
-      userObj = {
-        id: existing.id,
-        name: existing.name,
-        email: existing.email,
-        role: existing.role,
-        avatarUrl: avatarUrl || existing.avatar_url,
-        authProvider: existing.auth_provider,
-        phone: decrypt(existing.phone_encrypted),
-        address: decrypt(existing.address_encrypted),
-      };
+      userObj = formatAuthUser(existing, { avatarUrl: avatarUrl || existing.avatar_url });
     } else {
-      const [result] = await pool.execute(
-        `INSERT INTO users (name, email, google_id, avatar_url, auth_provider, role)
-         VALUES (?, ?, ?, ?, 'google', 'customer')`,
-        [name, email, googleId, avatarUrl]
-      );
+      const now = new Date();
+      const result = await users.insertOne({
+        name,
+        email,
+        password_hash: null,
+        google_id: googleId,
+        avatar_url: avatarUrl,
+        auth_provider: 'google',
+        phone_encrypted: null,
+        address_encrypted: null,
+        role: 'customer',
+        created_at: now,
+        updated_at: now,
+      });
       userObj = {
-        id: result.insertId,
+        id: result.insertedId.toHexString(),
         name,
         email,
         role: 'customer',
@@ -216,25 +235,19 @@ router.post('/google', validate(googleAuthSchema), async (req, res, next) => {
 
 router.get('/me', requireAuth, async (req, res, next) => {
   try {
-    const [rows] = await pool.execute(
-      'SELECT id, name, email, avatar_url, auth_provider, phone_encrypted, address_encrypted, role, created_at FROM users WHERE id = ?',
-      [req.user.id]
-    );
+    const userObjId = toObjectId(req.user.id);
+    if (!userObjId) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
 
-    if (rows.length === 0) {
+    const { users } = await getCollections();
+    const u = await users.findOne({ _id: userObjId });
+    if (!u) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const u = rows[0];
     return res.json({
-      id: u.id,
-      name: u.name,
-      email: u.email,
-      role: u.role,
-      avatarUrl: u.avatar_url,
-      authProvider: u.auth_provider,
-      phone: decrypt(u.phone_encrypted),
-      address: decrypt(u.address_encrypted),
+      ...formatAuthUser(u),
       createdAt: u.created_at,
     });
   } catch (err) {
@@ -244,14 +257,30 @@ router.get('/me', requireAuth, async (req, res, next) => {
 
 router.put('/me', requireAuth, validate(updateProfileSchema), async (req, res, next) => {
   try {
+    const userObjId = toObjectId(req.user.id);
+    if (!userObjId) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+
     const { name, phone, address } = req.body;
     const cleanPhone = phone ? phone.trim() : null;
     const cleanAddress = address ? address.trim() : null;
 
-    await pool.execute(
-      'UPDATE users SET name = ?, phone_encrypted = ?, address_encrypted = ? WHERE id = ?',
-      [name, encrypt(cleanPhone), encrypt(cleanAddress), req.user.id]
+    const { users } = await getCollections();
+    const result = await users.updateOne(
+      { _id: userObjId },
+      {
+        $set: {
+          name,
+          phone_encrypted: encrypt(cleanPhone),
+          address_encrypted: encrypt(cleanAddress),
+          updated_at: new Date(),
+        },
+      }
     );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
 
     return res.json({
       user: {
